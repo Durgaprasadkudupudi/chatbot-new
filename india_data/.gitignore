@@ -1,0 +1,28 @@
+# Media files are not committed to git -- they are downloaded via fetch scripts
+data/photos/*
+data/videos/*
+data/audio/*
+data/text/*
+
+# Metadata is generated, not committed
+metadata.json
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+*.swp
