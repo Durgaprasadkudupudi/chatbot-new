@@ -3,170 +3,119 @@ import json
 import requests
 import re
 
-# LLM-based agent using Ollama/Llama 
-# LLM-based agent using Ollama/Llama 
-# MCP Tool definitions - Define available skills/tools for the agent
-TOOLS = [
-    {"name": "get_status", "description": "Get customer order status using name", "parameters": {"name": "string"}},
-    {"name": "search_india_text", "description": "Search Wikipedia corpus about India", "parameters": {"query": "string"}},
-    {"name": "search_india_media", "description": "Find photos/videos about India by topic", "parameters": {"topic": "string"}},
-    {"name": "get_indian_audio", "description": "Get audio clip for a language code (hi, te, ta, etc.)", "parameters": {"language_code": "string"}}
-]
-
-# Ollama configuration
-OLLAMA_API_URL = "http://localhost:11434/api/generate"
-OLLAMA_MODEL = "mistral"  
-
+from mcp.hybrid_tools import search_hybrid_knowledge_base
+from mcp.multimodal_tools import get_image_with_clip, get_audio_with_model, get_video_with_model
+from Rag.retriever import retrieve, build_prompt, ask_llama
 
 def _get_all_customer_names():
-    conn = sqlite3.connect("orders.db")
-    cursor = conn.cursor()
-    cursor.execute("SELECT name FROM customers")
-    results = [row[0] for row in cursor.fetchall()]
-    conn.close()
-    return results
+    try:
+        conn = sqlite3.connect("orders.db")
+        cursor = conn.cursor()
+        cursor.execute("SELECT name FROM customers")
+        results = [row[0] for row in cursor.fetchall()]
+        conn.close()
+        return results
+    except Exception:
+        return []
 
-
-def _extract_customer_name_from_text(user_input: str, customer_names: list):
-    """
-    Fallback: Try to match customer names in the user input using fuzzy matching
-    """
-    text_lower = user_input.lower()
+def intent_detection(user_input: str):
+    """Detect the intent of the user query."""
+    user_input_lower = user_input.lower()
+    
+    # Check Database Intent (Customer Details)
+    customer_names = _get_all_customer_names()
     for name in customer_names:
-        if name.lower() in text_lower:
-            return name
-    return None
-
+        if name.lower() in user_input_lower and any(k in user_input_lower for k in ["status", "order", "where", "check", "track", "delivery", "details", "fetch"]):
+            return {"intent": "database", "name": name}
+    
+    # Catch edge cases where name might be combined like John123
+    if "customer" in user_input_lower and ("details" in user_input_lower or "fetch" in user_input_lower):
+        # Extract potential name
+        words = user_input_lower.split()
+        for i, w in enumerate(words):
+            if w == "customer" and i + 1 < len(words):
+                name = words[i+1]
+                if name not in ["details", "is", "the"]:
+                    return {"intent": "database", "name": name}
+    
+    # Check Image Intent
+    if any(w in user_input_lower for w in ["image", "photo", "pic", "picture", "show me image"]):
+        return {"intent": "image"}
+        
+    # Check Audio Intent
+    if any(w in user_input_lower for w in ["audio", "listen", "sound", "song", "music", "play"]):
+        return {"intent": "audio"}
+        
+    # Check Video Intent
+    if any(w in user_input_lower for w in ["video", "clip", "watch", "show installation video", "show video"]):
+        return {"intent": "video"}
+        
+    # Default to FAQ / Knowledge
+    return {"intent": "faq"}
 
 def agent_decision(user_input: str):
     """
-    Orchestrator Agent: Decides whether to use Customer Service tools or India Knowledge tools.
+    Agent determines if the user is asking a customer service question, 
+    multimedia query, or a general knowledge query.
     """
+    intent_data = intent_detection(user_input)
+    intent = intent_data["intent"]
+    print(f"Agent detected intent: {intent}")
     
-    customer_names = _get_all_customer_names()
-    names_list = ", ".join(customer_names)
-    
-    # 🔹 Quick Keyword Pre-check (Heuristic for speed/reliability)
-    user_input_lower = user_input.lower()
-    
-    # 1. Media check
-    if any(k in user_input_lower for k in ["photo", "image", "picture", "video", "clip"]):
-        topics = {
-            "taj mahal": ["taj", "mahal"],
-            "indian railways": ["railway", "train"],
-            "kathakali dance": ["kathakali", "dance", "performance"],
-            "kerala": ["kerala", "backwaters"],
-            "varanasi": ["varanasi", "ghat"],
-            "madurai": ["madurai", "temple"],
-            "indian cuisine": ["cuisine", "food", "dish", "curry"],
-            "holi": ["holi", "color"]
-        }
-        for topic, keywords in topics.items():
-            if topic in user_input_lower or any(k in user_input_lower for k in keywords):
-                return {"tool": "search_india_media", "args": {"topic": topic}}
-    
-    # 🔹 Domain Detection (needed for fallbacks)
-    india_keywords = ["india", "taj mahal", "cuisine", "holi", "kathak", "railway", "kerala", "varanasi", "madurai", "audio", "video", "photo", "language", "hindi", "tamil", "telugu", "train", "food", "dance"]
-    is_india_query = any(k in user_input_lower for k in india_keywords)
-    
-    # 2. Audio check
-    lang_map = {"hindi": "hi", "tamil": "ta", "telugu": "te", "bengali": "bn", "marathi": "mr", "gujarati": "gu", "malayalam": "ml", "kannada": "kn", "punjabi": "pa", "urdu": "ur", "sanskrit": "sa"}
-    for lang, code in lang_map.items():
-        if lang in user_input_lower:
-            return {"tool": "get_indian_audio", "args": {"language_code": code}}
-            
-    # 3. Status check
-    for name in customer_names:
-        if name.lower() in user_input_lower and any(k in user_input_lower for k in ["status", "order", "where", "check"]):
-            return {"tool": "get_status", "args": {"name": name}}
-
-    system_prompt = f"""You are a multi-domain assistant. You handle two types of queries:
-1. **Customer Service**: Checking order status for Sahitha, Rahul, or Ananya.
-2. **India Knowledge Base**: Answering questions about India (History, Culture, Media).
-
-Available Tools:
-- get_status(name): For customer order status.
-- search_india_text(query): Search Wikipedia articles about India.
-- search_india_media(topic): Find photos/videos of monuments, dance, etc.
-- get_indian_audio(language_code): Get audio clips in specific languages (hi, te, ta, bn, mr, gu, ml, kn, pa, ur, sa, en).
-
-Available Customers: {names_list}
-
-IMPORTANT:
-- If the user asks about India, use the India tools.
-- If the user asks about a person's status, use get_status.
-- If multiple tools are needed (e.g., "Show me a photo and tell me about Taj Mahal"), pick the best one or describe both.
-
-Always respond with valid JSON in this format:
-{{"intent": "tool_call" | "chat" | "out_of_scope", "tool_name": "name", "args": {{...}}, "message": "response"}}
-
-User message: {user_input}"""
-
-    try:
-        # Make request to Ollama
-        response = requests.post(
-            OLLAMA_API_URL,
-            json={
-                "model": OLLAMA_MODEL,
-                "prompt": system_prompt,
-                "stream": False,
-                "temperature": 0.1 
-            },
-            timeout=60  # Increased timeout
-        )
+    if intent == "database":
+        return {"tool": "get_status", "args": {"name": intent_data.get("name", "")}}
         
-        if response.status_code == 200:
-            result = response.json()
-            response_text = result.get("response", "").strip()
+    elif intent == "image":
+        results = get_image_with_clip(user_input, top_k=1)
+        if results:
+            return {"tool": "render_media", "args": {"media_type": "image", "result": results[0]}}
+        else:
+            return {"response": "Sorry, I couldn't find an image matching your request."}
             
-            try:
-                json_start = response_text.find('{')
-                json_end = response_text.rfind('}') + 1
-                if json_start >= 0 and json_end > json_start:
-                    json_str = response_text[json_start:json_end]
-                    parsed = json.loads(json_str)
-                    
-                    intent = parsed.get("intent", "chat")
-                    tool_name = parsed.get("tool_name", "")
-                    args = parsed.get("args", {})
-                    
-                    if intent == "tool_call" and tool_name:
-                        # Special handling for get_status to ensure name is correct
-                        if tool_name == "get_status":
-                            c_name = args.get("name", "")
-                            if c_name not in customer_names:
-                                fallback = _extract_customer_name_from_text(user_input, customer_names)
-                                if fallback: args["name"] = fallback
-                        
-                        return {"tool": tool_name, "args": args}
-                    
-                    return {"response": parsed.get("message", "I can help you with customer orders or information about India.")}
-            except:
-                pass
+    elif intent == "audio":
+        results = get_audio_with_model(user_input, top_k=1)
+        if results:
+            return {"tool": "render_media", "args": {"media_type": "audio", "result": results[0]}}
+        else:
+            return {"response": "Sorry, I couldn't find an audio matching your request."}
+            
+    elif intent == "video":
+        results = get_video_with_model(user_input, top_k=1)
+        if results:
+            return {"tool": "render_media", "args": {"media_type": "video", "result": results[0]}}
+        else:
+            return {"response": "Sorry, I couldn't find a video matching your request."}
+            
+    elif intent == "faq":
+        print(f"Agent routing query to Vector Search + LLM: '{user_input}'")
         
-        # Fallback logic if LLM output is messy or 200 but failed parsing
-        if is_india_query:
-            return {"tool": "search_india_text", "args": {"query": user_input}}
-        
-        fallback_name = _extract_customer_name_from_text(user_input, customer_names)
-        if fallback_name:
-            return {"tool": "get_status", "args": {"name": fallback_name}}
+        # Step 1: Retrieve context
+        try:
+            top_docs, scores = retrieve(user_input, top_k=3)
             
-        return {"response": "I can help you with customer orders or information about India. What would you like to know?"}
+            if not top_docs or (scores and scores[0] < 0.2): # Low confidence or no docs
+                # Try hybrid tools as fallback if FAQ fails
+                kb_response = search_hybrid_knowledge_base(user_input)
+                if kb_response["status"] == "success" and kb_response["results"]:
+                    # return wiki results
+                    return {
+                        "tool": "render_wiki_results",
+                        "args": {
+                            "query": user_input,
+                            "results": kb_response["results"],
+                            "expanded": kb_response["expanded"],
+                            "source": kb_response.get("source", "wikipedia")
+                        }
+                    }
+                return {"response": "I couldn't find an answer to your question in the FAQ or the Knowledge Base."}
+                
+            # Step 2: Query LLM
+            prompt = build_prompt(user_input, top_docs)
+            answer = ask_llama(prompt)
             
-    except Exception as e:
-        # Final fallback even on timeout/connection error
-        if is_india_query:
-            # If it's an India query, try media search first if keywords match, else text
-            if any(k in user_input_lower for k in ["photo", "video", "image"]):
-                for k in ["taj mahal", "holi", "kathak", "kerala", "varanasi", "madurai", "cuisine"]:
-                    if k in user_input_lower:
-                        return {"tool": "search_india_media", "args": {"topic": k}}
-            return {"tool": "search_india_text", "args": {"query": user_input}}
-            
-        fallback_name = _extract_customer_name_from_text(user_input, customer_names)
-        if fallback_name:
-            return {"tool": "get_status", "args": {"name": fallback_name}}
-            
-        return {"response": f"The AI is currently slow or unavailable, but I can still try to help with basic requests. (Error: {str(e)})"}
-
+            return {"response": answer}
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            print(f"Error in FAQ flow: {e}")
+            return {"response": "There was an error processing your FAQ request."}

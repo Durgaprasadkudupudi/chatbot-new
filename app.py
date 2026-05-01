@@ -1,37 +1,14 @@
-from flask import Flask, request, send_from_directory, render_template_string
+from flask import Flask, request, send_from_directory
 import sqlite3
 import sys
 import os
 
-# Add parent directory to path for RAG imports
+# Add parent directory to path
 sys.path.append(os.path.abspath(os.path.dirname(__file__)))
 
-# MCP imports - Used for LLM-based agent decision making and tool execution
-from mcp.agent import agent_decision  # MCP agent using Llama/Ollama LLM for intelligent decision making
-from mcp.executor import execute_tool  # MCP executor to run skills
-
-# RAG imports - For FAQ-based retrieval and LLM answer generation
-try:
-    from Rag.simple_faq import get_faq_answer
-    RAG_ENABLED = True
-    print("FAQ System ENABLED")
-except ImportError as e:
-    RAG_ENABLED = False
-    print(f"FAQ System DISABLED: {e}")
-except Exception as e:
-    RAG_ENABLED = False
-    print(f"FAQ System ERROR: {e}")
-    import traceback
-    traceback.print_exc()
+from mcp.agent import agent_decision
 
 app = Flask(__name__)
-
-# 🔹 MEDIA SERVING ROUTE
-@app.route('/media/<path:filename>')
-def serve_media(filename):
-    """Serve media files from the india_data/data directory"""
-    media_dir = os.path.abspath(os.path.join(os.getcwd(), "india_data"))
-    return send_from_directory(media_dir, filename)
 
 # 🔹 CHAT HISTORY
 chat_history = []
@@ -40,7 +17,6 @@ chat_history = []
 def init_db():
     conn = sqlite3.connect("orders.db")
     cursor = conn.cursor()
-
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS customers (
         id INTEGER,
@@ -48,23 +24,17 @@ def init_db():
         status TEXT
     )
     """)
-
     cursor.execute("SELECT COUNT(*) FROM customers")
-    count = cursor.fetchone()[0]
-
-    if count == 0:
+    if cursor.fetchone()[0] == 0:
         cursor.execute("INSERT INTO customers VALUES (101, 'Sahitha', 'Delivered')")
         cursor.execute("INSERT INTO customers VALUES (102, 'Rahul', 'Pending')")
         cursor.execute("INSERT INTO customers VALUES (103, 'Ananya', 'Shipped')")
-
     conn.commit()
     conn.close()
 
 init_db()
 
-# 🔹 DATABASE QUERY FUNCTION
 def query_customer_from_db(customer_name):
-    """Query SQLite database for customer information"""
     try:
         conn = sqlite3.connect("orders.db")
         cursor = conn.cursor()
@@ -72,201 +42,153 @@ def query_customer_from_db(customer_name):
         result = cursor.fetchone()
         conn.close()
         return result
-    except Exception as e:
-        print(f"Database error: {e}")
+    except:
         return None
 
-def extract_customer_name(query):
-    """Extract customer name from query by checking database"""
-    conn = sqlite3.connect("orders.db")
-    cursor = conn.cursor()
-    cursor.execute("SELECT name FROM customers")
-    customers = [row[0] for row in cursor.fetchall()]
-    conn.close()
+def format_wiki_results(results, expanded, source):
+    """
+    Formats the vector store retrieval results into a string with HTML
+    to visibly demonstrate the semantic retrieval and chunking.
+    """
+    html = ""
+    if expanded:
+        html += "<div style='color: #10b981; font-weight: bold; margin-bottom: 10px;'>🚀 Cold Start: Wikipedia topic was dynamically fetched and ingested!</div>"
     
-    # Convert query to lowercase for matching
-    query_lower = query.lower()
+    source_label = "Local India Corpus" if source == "local" else "Wikipedia Database"
+    html += f"<div style='margin-bottom: 10px; font-weight: bold;'>📚 Retrieved Vector Store Chunks ({source_label}):</div>"
     
-    # Check if any customer name appears in the query (case-insensitive)
-    for customer in customers:
-        if customer.lower() in query_lower:
-            return customer
-    
-    return None
-
-def detect_name_in_query(query):
-    """Detect if a name-like word appears in the query"""
-    query_lower = query.lower()
-    india_keywords = ['india', 'taj', 'mahal', 'kerala', 'varanasi', 'madurai', 'holi', 'kathak', 'railway', 'cuisine', 'audio', 'video', 'photo']
-    if any(k in query_lower for k in india_keywords):
-        return None
-
-    # Common keywords that are NOT names (expanded list)
-    non_name_words = {
-        'my', 'your', 'order', 'status', 'please', 'hello', 'hi', 'what', 
-        'is', 'the', 'for', 'of', 'and', 'a', 'to', 'check', 'get', 'show',
-        'tell', 'give', 'have', 'has', 'can', 'do', 'does', 'will', 'i', 'me',
-        'delivery', 'tracking', 'payment', 'refund', 'return', 'shipping',
-        'track', 'process', 'how', 'where', 'when', 'why', 'with', 'as', 'by',
-        'from', 'on', 'in', 'at', 'that', 'this', 'be', 'an', 'it', 'help',
-        'cancel', 'exchange', 'replace', 'money', 'about', 'during', 'after',
-        'india', 'taj', 'mahal', 'kerala', 'varanasi', 'madurai', 'holi', 'kathak', 'railway', 'cuisine', 'audio', 'video', 'photo'
-    }
-    
-    words = query.lower().split()
-    
-    # Look for words before keywords like "order", "status", "delivery"
-    name_keywords = ['order', 'status', 'delivery', 'tracking', 'payment', 'refund', 'return']
-    
-    for i, word in enumerate(words):
-        cleaned_word = word.rstrip('.,!?;:')
+    for i, res in enumerate(results):
+        score = res.get("score", 0)
+        meta = res.get("metadata", {})
+        chunk_text = res.get("chunk", "")
         
-        # If this word is a name keyword, check the previous word
-        if cleaned_word in name_keywords and i > 0:
-            prev_word = words[i-1].rstrip('.,!?;:')
-            if prev_word not in non_name_words and len(prev_word) > 1:
-                return prev_word.capitalize()
-    
-    # Also check for capitalized words (like "Balu", "Rahul")
-    for word in query.split():
-        cleaned_word = word.rstrip('.,!?;:')
-        if len(cleaned_word) > 1 and cleaned_word[0].isupper():
-            if cleaned_word.lower() not in non_name_words:
-                return cleaned_word
-    
-    return None
-
-# 🔹 CUSTOMER SERVICE CLASSIFIER
-def is_customer_service_question(query):
-    """Detect if question is related to customer service or the India corpus"""
-    keywords = [
-        'order', 'shipping', 'delivery', 'payment', 'refund', 'return', 'exchange',
-        'track', 'status', 'cancellation', 'discount', 'coupon', 'promo', 'billing',
-        'invoice', 'receipt', 'account', 'password', 'login', 'help', 'support',
-        'warranty', 'price', 'cost', 'offer', 'sale', 'deal', 'how long', 'when',
-        'where is', 'how to', 'can i', 'do you', 'customer', 'order status', 'delivery time',
-        'how much', 'charges', 'fee', 'tax', 'shipping fee', 'contact', 'address',
-        'phone', 'email', 'replacement', 'broken', 'damaged', 'defective', 'faulty',
-        'india', 'taj', 'mahal', 'kerala', 'varanasi', 'madurai', 'holi', 'kathak', 'railway', 
-        'cuisine', 'audio', 'video', 'photo', 'image', 'picture', 'monument', 'temple', 'vanakkam', 'namaste'
-    ]
-    
-    query_lower = query.lower().strip()
-    
-    # Check if any keyword is in the query
-    if any(k in query_lower for k in keywords):
-        return True
+        media_type = meta.get("type", "text")
+        
+        html += f"<div style='background: rgba(255,255,255,0.05); padding: 10px; border-radius: 8px; margin-bottom: 10px; border-left: 4px solid var(--accent);'>"
+        html += f"<div style='font-size: 0.85em; color: var(--accent-2); margin-bottom: 4px;'>"
+        html += f"<b>Source:</b> {meta.get('title', 'Unknown')} > {meta.get('section', 'Unknown')} | "
+        html += f"<b>Similarity Score:</b> {score:.4f}"
+        html += f"</div>"
+        
+        media_url = meta.get("url", "")
+        
+        if media_type in ["image", "photos"]:
+            html += f"<img src='{media_url}' style='max-width: 100%; border-radius: 4px; margin-top: 8px;' alt='Image'/>"
+            if chunk_text:
+                html += f"<div style='font-size: 0.85em; margin-top: 5px; color: var(--muted);'>{chunk_text}</div>"
+        elif media_type == "audio":
+            html += f"<audio controls style='width:100%; margin-top:8px;'><source src='{media_url}' type='audio/mpeg'></audio>"
+            if chunk_text:
+                html += f"<div style='font-size: 0.85em; margin-top: 5px; color: var(--muted);'>{chunk_text}</div>"
+        elif media_type == "videos":
+            html += f"<video controls style='width:100%; border-radius:4px; margin-top:8px;'><source src='{media_url}' type='video/webm'></video>"
+            if chunk_text:
+                html += f"<div style='font-size: 0.85em; margin-top: 5px; color: var(--muted);'>{chunk_text}</div>"
+        else:
+            html += f"<div style='font-size: 0.95em;'>{chunk_text}</div>"
             
-    # Also check if it's a name query
-    if detect_name_in_query(query):
-        return True
-    
-    return False
+        html += "</div>"
+        
+    return html
 
-# 🔹 MAIN ROUTE
+def format_media_result(result, media_type):
+    """Formats a single media result into HTML."""
+    html = f"<div style='background: rgba(255,255,255,0.05); padding: 10px; border-radius: 8px; margin-bottom: 10px; border-left: 4px solid var(--accent);'>"
+    html += f"<div style='font-size: 0.85em; color: var(--accent-2); margin-bottom: 4px;'>"
+    html += f"<b>Title:</b> {result.get('title', 'Unknown')} | "
+    html += f"<b>Confidence:</b> {result.get('score', 0):.4f}"
+    html += f"</div>"
+    
+    media_url = result.get("url", "")
+    desc = result.get("description", "")
+    
+    if media_type == "image":
+        html += f"<img src='{media_url}' style='max-width: 100%; border-radius: 4px; margin-top: 8px;' alt='Image'/>"
+    elif media_type == "audio":
+        html += f"<audio controls style='width:100%; margin-top:8px;'><source src='{media_url}' type='audio/mpeg'></audio>"
+    elif media_type == "video":
+        html += f"<video controls style='width:100%; border-radius:4px; margin-top:8px;'><source src='{media_url}' type='video/webm'></video>"
+        
+    if desc:
+        html += f"<div style='font-size: 0.85em; margin-top: 5px; color: var(--muted);'>{desc}</div>"
+        
+    html += "</div>"
+    return html
+
+@app.route('/media/<path:filename>')
+def serve_media(filename):
+    """Serve media files from known data locations for the Flask UI."""
+    # Candidate directories (repo-root data, india_data/data, multimodal_rag/data)
+    base_dir = os.path.dirname(__file__)
+    candidates = [
+        os.path.join(base_dir, 'data'),
+        os.path.join(base_dir, 'india_data', 'data'),
+        os.path.join(base_dir, 'india_data'),
+        os.path.join(base_dir, 'multimodal_rag', 'data'),
+    ]
+
+    safe_filename = filename.replace('\\', '/').lstrip('./')
+    if safe_filename.startswith('data/'):
+        safe_filename = safe_filename[len('data/'):]
+
+    for base in candidates:
+        full = os.path.join(base, safe_filename)
+        try:
+            if os.path.exists(full) and os.path.isfile(full):
+                rel_dir = os.path.dirname(full)
+                fname = os.path.basename(full)
+                return send_from_directory(rel_dir, fname)
+        except Exception:
+            continue
+
+    return ('Not found', 404)
+
 @app.route("/", methods=["GET", "POST"])
 def home():
     global chat_history
 
     if request.method == "POST":
         user_input = request.form["message"]
-
         reply = None
-        status_code = 200
         
-        # 🔹 STEP 0: Customer Service Check
-        if not is_customer_service_question(user_input):
-            reply = "❌ Access Denied: This query is not related to customer service. I can only assist with orders, shipping, and support topics."
-            status_code = 403
+        # Let the agent decide (Order DB vs Dynamic Wikipedia RAG)
+        decision = agent_decision(user_input)
         
-        # 🔹 STEP 1: Customer Database Query (Name-based)
-        if reply is None:
-            # Check if user is asking about a specific person
-            detected_name = detect_name_in_query(user_input)
-            
-            # Also try the exact name extractor from current DB
-            db_name = extract_customer_name(user_input)
-            
-            # Use whichever name we found
-            lookup_name = db_name or detected_name
-            
-            if lookup_name:
-                customer_data = query_customer_from_db(lookup_name)
+        if "response" in decision:
+            reply = decision["response"]
+        elif "tool" in decision:
+            if decision["tool"] == "get_status":
+                customer_name = decision["args"]["name"]
+                customer_data = query_customer_from_db(customer_name)
                 if customer_data:
-                    customer_id, name, status = customer_data
-                    reply = f"{name}'s order status is: {status}"
-                # 🔹 REMOVED: Immediate "User not found" return. 
-                # Instead, if it's not in the DB, we continue to check if it's an India Knowledge question.
-        
-        # 🔹 STEP 2: FAQ Retrieval via RAG (General queries)
-        if reply is None and RAG_ENABLED:
-            try:
-                # Retrieve FAQ answer directly (includes Mistral generation)
-                faq_answer = get_faq_answer(user_input, top_k=3)
-                
-                if faq_answer:
-                    reply = faq_answer
-            except Exception as e:
-                print(f"FAQ error: {e}")
-                reply = None
-        
-        # 🔹 STEP 3: MCP Agent Fallback (Complex customer-service questions)
-        if reply is None:
-            decision = agent_decision(user_input)
-            
-            if "response" in decision:
-                reply = decision["response"]
-            elif "tool" in decision:
-                reply = execute_tool(decision["tool"], decision["args"])
+                    reply = f"{customer_data[1]}'s order status is: {customer_data[2]}"
+                else:
+                    reply = f"Customer '{customer_name}' not found."
+            elif decision["tool"] == "render_wiki_results":
+                results = decision["args"]["results"]
+                expanded = decision["args"]["expanded"]
+                source = decision["args"].get("source", "wikipedia")
+                reply = format_wiki_results(results, expanded, source)
+            elif decision["tool"] == "render_media":
+                media_type = decision["args"]["media_type"]
+                result = decision["args"]["result"]
+                reply = format_media_result(result, media_type)
             else:
-                reply = "I'm a customer service assistant. I can only help with checking customer order statuses or answering support questions."
+                reply = "Unknown action."
 
-        # 💬 Save chat
+        # Save chat
         chat_history.append(("user", user_input))
         chat_history.append(("bot", reply))
 
-        if status_code == 403:
-             # If it's a 403, we still want to show the message in the UI, 
-             # but we'll return it with the correct status code if it's an API.
-             # In this Flask app, we'll just continue to render the template.
-             pass
-
-    # 🔹 Build chat UI
+    # Build chat UI
     chat_html = ""
     for sender, message in chat_history:
-        # Convert newlines to HTML line breaks and format markdown-style text
-        formatted_message = message.replace('\n', '<br>')
-        formatted_message = formatted_message.replace('**', '<strong>').replace('• ', '&nbsp;&nbsp;• ')
-        
-        # 🔹 Multimodal Rendering Logic
-        # Detect media file links like (File: /media/photos/...)
-        import re
-        
-        # Images
-        formatted_message = re.sub(
-            r'\(File: (/media/data/photos/[^)]+)\)', 
-            r'<br><img src="\1" style="width:100%; border-radius:8px; margin-top:8px; box-shadow:0 4px 12px rgba(0,0,0,0.3);">', 
-            formatted_message
-        )
-        
-        # Audio
-        formatted_message = re.sub(
-            r'\(File: (/media/data/audio/[^)]+)\)', 
-            r'<br><audio controls style="width:100%; margin-top:8px;"><source src="\1" type="audio/mpeg">Your browser does not support the audio element.</audio>', 
-            formatted_message
-        )
-        
-        # Video
-        formatted_message = re.sub(
-            r'\(File: (/media/data/videos/[^)]+)\)', 
-            r'<br><video controls style="width:100%; border-radius:8px; margin-top:8px;"><source src="\1" type="video/webm">Your browser does not support the video tag.</video>', 
-            formatted_message
-        )
-        
         if sender == "user":
+            formatted_message = message.replace('\n', '<br>')
             chat_html += f'<div class="message user"><div class="bubble">{formatted_message}</div></div>'
         else:
-            chat_html += f'<div class="message bot"><div class="bubble">{formatted_message}</div></div>'
+            # message already contains HTML for the bot if it's a wiki result
+            chat_html += f'<div class="message bot"><div class="bubble">{message}</div></div>'
 
     return f"""
 <html>
@@ -281,7 +203,6 @@ def home():
     --accent: #6366f1;
     --accent-2: #06b6d4;
 }}
-/* Light theme variables applied when <body class="light"> */
 body.light {{
     --bg-1: #f3f4f6;
     --bg-2: #ffffff;
@@ -303,7 +224,7 @@ body {{
     color: #e6eef8;
 }}
 .chat-shell {{
-    width: 480px;
+    width: 600px; /* Widened slightly to fit RAG chunks nicely */
     max-width: 96%;
     max-height: 90vh;
     height: auto;
@@ -334,7 +255,7 @@ body {{
 .chat-box {{
     padding: 18px;
     flex: 1 1 auto;
-    min-height: 0; /* allow the box to shrink and scroll correctly */
+    min-height: 0;
     overflow-y: auto;
     display: flex;
     flex-direction: column;
@@ -345,7 +266,7 @@ body {{
     display: flex;
     align-items: flex-end;
     gap: 10px;
-    max-width: 82%;
+    max-width: 90%; /* Increased max-width */
 }}
 .message.bot {{
     margin-right: auto;
@@ -354,29 +275,24 @@ body {{
     margin-left: auto;
     flex-direction: row-reverse;
 }}
-.avatar {{
-    width: 36px;
-    height: 36px;
-    border-radius: 50%;
-    background: rgba(255,255,255,0.03);
-    display:flex;align-items:center;justify-content:center;color:#fff;font-weight:700;font-size:14px;
-}}
 .bubble {{
     padding: 10px 14px;
     border-radius: 14px;
     background: rgba(255,255,255,0.03);
     color: #e6eef8;
-    white-space: pre-wrap;
+    white-space: normal; /* Changed from pre-wrap to support HTML correctly */
     word-break: break-word;
     box-shadow: 0 6px 18px rgba(2,6,23,0.45);
 }}
 .message.user .bubble {{
     background: linear-gradient(90deg,#06b6d4,#10b981);
     color: #04202a;
+    white-space: pre-wrap; /* keep pre-wrap for user input */
 }}
 .message.bot .bubble {{
     background: linear-gradient(90deg,#0b1220,var(--accent));
     color: #fff;
+    width: 100%;
 }}
 .input-area {{
     padding: 14px;
@@ -408,44 +324,35 @@ body {{
 }}
 </style>
 </head>
-
 <body>
 <div class="chat-shell">
     <div class="header">
-        <div class="logo">AI</div>
+        <div class="logo">RAG</div>
         <div style="flex:1;">
-            <div class="title"> Customer Assistant</div>
-            <div class="subtitle">Quickly check order statuses — private & local</div>
+            <div class="title"> Dynamic Wikipedia Agent</div>
+            <div class="subtitle">Semantic Vector Retrieval + Cold Start Expansion</div>
         </div>
         <div style="display:flex;gap:8px;align-items:center;">
             <button id="themeToggle" title="Toggle theme" style="padding:8px 10px;border-radius:8px;border:none;cursor:pointer;background:rgba(255,255,255,0.03);color:var(--muted);">🌙</button>
         </div>
     </div>
-
     <div class="chat-box">
         {chat_html}
     </div>
-
     <form method="POST" class="input-area">
-        <input name="message" placeholder="Type a message (e.g. 'Rahul')" type="text" required />
+        <input name="message" placeholder="Ask about any Wikipedia topic..." type="text" required />
         <button type="submit">Send</button>
     </form>
 </div>
-
 <script>
-    // Auto-scroll chat to bottom on load
     window.addEventListener('load', function() {{
         const box = document.querySelector('.chat-box');
         if (box) {{ box.scrollTop = box.scrollHeight; }}
     }});
-
-    // Allow Enter to submit when focused in input
     const input = document.querySelector('input[name="message"]');
     if (input) {{
         input.addEventListener('keydown', function(e) {{ if (e.key === 'Enter') {{ e.preventDefault(); this.form.submit(); }} }});
     }}
-
-    // Theme toggle: persist choice in localStorage
     const themeToggle = document.getElementById('themeToggle');
     function applyTheme(isLight) {{
         if (isLight) {{
@@ -456,11 +363,8 @@ body {{
             themeToggle.textContent = '🌙';
         }}
     }}
-
-    // initialize from localStorage
     const stored = localStorage.getItem('mcp_theme');
     applyTheme(stored === 'light');
-
     if (themeToggle) {{
         themeToggle.addEventListener('click', function() {{
             const isLight = document.body.classList.toggle('light');
@@ -469,7 +373,6 @@ body {{
         }});
     }}
 </script>
-
 </body>
 </html>
 """

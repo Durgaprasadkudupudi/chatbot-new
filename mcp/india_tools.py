@@ -67,12 +67,22 @@ def get_india_media(query):
     for item in _metadata:
         searchable = f"{item['title']} {item['description']} {' '.join(item.get('tags', []))}".lower()
         if query in searchable:
+            # Normalize local_path -> strip leading data/ or india_data/ prefix and fix separators
+            raw = item.get('local_path', '') or item.get('filename', '')
+            raw = raw.replace('\\', '/')
+            if raw.startswith('india_data/'):
+                raw = raw[len('india_data/'):]
+            if raw.startswith('./'):
+                raw = raw[2:]
+            if raw.startswith('data/'):
+                raw = raw[len('data/'):]
+
             matches.append({
                 "id": item["id"],
                 "modality": item["modality"],
                 "title": item["title"],
                 "description": item["description"],
-                "path": f"/media/{item['local_path'].replace('\\', '/')}",
+                "path": f"/media/{raw}",
                 "mime": item["mime"]
             })
             if len(matches) >= 5: break
