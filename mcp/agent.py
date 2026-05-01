@@ -5,7 +5,36 @@ import re
 
 from mcp.hybrid_tools import search_hybrid_knowledge_base
 from mcp.multimodal_tools import get_image_with_clip, get_audio_with_model, get_video_with_model
-from Rag.retriever import retrieve, build_prompt, ask_llama
+from mcp.wiki_tools import retrieve_wiki
+import requests
+
+
+OLLAMA_API_URL = "http://localhost:11434/api/generate"
+OLLAMA_MODEL = "mistral"
+
+
+def build_prompt(query, context_docs):
+    context = "\n".join([f"FAQ: {doc.get('chunk','')}" for doc in context_docs])
+    prompt = f"""
+You are a helpful assistant. Use the following FAQs to answer the user's question as accurately as possible. If the answer is not in the FAQs, say you don't know.
+
+FAQs:
+{context}
+
+User question: {query}
+Answer: """
+    return prompt
+
+
+def ask_llama(prompt):
+    payload = {
+        "model": OLLAMA_MODEL,
+        "prompt": prompt,
+        "stream": False
+    }
+    resp = requests.post(OLLAMA_API_URL, json=payload, timeout=60)
+    resp.raise_for_status()
+    return resp.json().get('response', 'No response from LLM')
 
 def _get_all_customer_names():
     try:
