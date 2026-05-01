@@ -5,3 +5,15 @@ __pycache__/
 orders.db
 *.log
 .env
+
+# Ignore FAISS and pickled index/data files
+Rag/*.index
+Rag/*.pkl
+*.index
+*.pkl
+
+# Ignore temporary logs and test outputs
+test_log*.txt
+
+# Ignore multimodal data dumps
+multimodal_rag/data/
